@@ -251,6 +251,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit the scoreboard summary as JSON to stdout (progress goes to stderr).",
     )
+    compare.add_argument(
+        "--first-pass",
+        action="store_true",
+        help="Cancel remaining model calls as soon as the first model PASSes verify.",
+    )
+    compare.add_argument(
+        "--scaffold",
+        action="store_true",
+        help="Allow models in --create mode to output multiple files (=== FILE: ... ===).",
+    )
 
     collab = subparsers.add_parser(
         "collab",
@@ -347,6 +357,31 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit the scoreboard summary as JSON to stdout (progress goes to stderr).",
     )
+    collab.add_argument(
+        "--scaffold",
+        action="store_true",
+        help="Allow models in --create mode to output multiple files (=== FILE: ... ===).",
+    )
+
+    ask_cmd = subparsers.add_parser(
+        "ask",
+        help="Frontier council for ANY prompt: answer -> peer critique -> synthesize.",
+    )
+    ask_cmd.add_argument("prompt", help="Question, architecture problem, or automation prompt.")
+    ask_cmd.add_argument("--file", default=None, metavar="PATH", help="Optional context file.")
+    ask_cmd.add_argument("--models", default=None, metavar="IDS", help="Comma-separated model ids.")
+    ask_cmd.add_argument(
+        "--tier", default="free", choices=["free", "paid", "hybrid", "all"],
+        help="Model pool when --models is omitted. Defaults to free.",
+    )
+    ask_cmd.add_argument("--synthesizer", default=None, metavar="ID", help="Model id to synthesize final answer.")
+    ask_cmd.add_argument("--skip-critique", action="store_true", help="Skip Phase 2 peer critique.")
+    ask_cmd.add_argument("--project-dir", default=".", metavar="PATH")
+    ask_cmd.add_argument("--registry", default="models.yaml", metavar="PATH")
+    ask_cmd.add_argument("--live", action="store_true")
+    ask_cmd.add_argument("--cache-dir", default=None, metavar="PATH")
+    ask_cmd.add_argument("--timeout", type=int, default=180, metavar="SECONDS")
+    ask_cmd.add_argument("--json", dest="json_output", action="store_true")
 
     init_cmd = subparsers.add_parser(
         "init",
@@ -861,7 +896,9 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     if getattr(args, "create", None):
         # Greenfield mode: no target file, models write the whole thing.
         filename = Path(args.create).name
-        prompt = build_create_prompt(args.task, filename)
+        prompt = build_create_prompt(
+            args.task, filename, multi_file=getattr(args, "scaffold", False),
+        )
         print(f"Bake-off (create {filename}): {len(pool)} model(s) — '{args.task}'", file=log_stream)
         if live_note:
             print(f"  registry: {live_note}", file=log_stream)
@@ -869,7 +906,8 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         print(file=log_stream)
         report = run_create(pool, filename, args.task, project_dir, config,
                             prompt, timeout_seconds=args.timeout,
-                            on_progress=progress)
+                            on_progress=progress,
+                            first_pass=getattr(args, "first_pass", False))
     else:
         if not args.path:
             print("council: give a target path or --create FILE", file=sys.stderr)
@@ -895,8 +933,14 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
         report = run_compare(pool, task, project_dir, config, prompt,
                              timeout_seconds=args.timeout,
-                             on_progress=progress)
+                             on_progress=progress,
+                             first_pass=getattr(args, "first_pass", False))
     outdir = write_compare_report(project_dir, report)
+    from council.scores import record_outcome
+    cache_dir = Path(args.cache_dir) if getattr(args, "cache_dir", None) else None
+    for r in report.rows:
+        if r.call_ok:
+            record_outcome(r.model_id, r.verdict == "PASS", r.latency_seconds, cache_dir=cache_dir)
 
     if json_mode:
         _emit_json_report(report, outdir)
@@ -946,7 +990,9 @@ def _cmd_collab(args: argparse.Namespace) -> int:
 
     if create_file:
         filename = Path(create_file).name
-        prompt = build_create_prompt(args.task, filename)
+        prompt = build_create_prompt(
+            args.task, filename, multi_file=getattr(args, "scaffold", False),
+        )
         print(f"Council (create {filename}): {len(pool)} mind(s) — '{args.task}'", file=log_stream)
         if live_note:
             print(f"  registry: {live_note}", file=log_stream)
@@ -1101,6 +1147,73 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ask(args: argparse.Namespace) -> int:
+    from council.synthesize import run_ask, write_ask_report
+
+    project_dir = Path(args.project_dir).resolve()
+    load_dotenv(project_dir / ".env")
+    try:
+        registry, live_note = _load_registry_for_run(
+            args.registry, project_dir,
+            getattr(args, "live", False),
+            getattr(args, "cache_dir", None),
+        )
+    except (RegistryError, DiscoveryError) as exc:
+        print(f"council: registry error: {exc}", file=sys.stderr)
+        return 2
+
+    pool, err = _select_pool(registry, args)
+    if err:
+        print(f"council: {err}", file=sys.stderr)
+        return 2
+
+    context_text = ""
+    if getattr(args, "file", None):
+        try:
+            context_text = Path(args.file).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            print(f"council: cannot read context file: {exc}", file=sys.stderr)
+            return 2
+
+    json_mode = getattr(args, "json_output", False)
+    log_stream = sys.stderr if json_mode else sys.stdout
+    progress = lambda msg: print(msg, file=log_stream, flush=True)
+
+    print(f"Council Ask: {len(pool)} mind(s)", file=log_stream)
+    if live_note:
+        print(f"  registry: {live_note}", file=log_stream)
+    print(f"  pool: {', '.join(m.id for m in pool)}", file=log_stream)
+    print(file=log_stream)
+
+    report = run_ask(
+        pool,
+        args.prompt,
+        context_text=context_text,
+        synthesizer_id=getattr(args, "synthesizer", None),
+        timeout_seconds=args.timeout,
+        skip_critique=getattr(args, "skip_critique", False),
+        on_progress=progress,
+    )
+    outdir = write_ask_report(project_dir, report)
+
+    if json_mode:
+        print(json.dumps({
+            "ask_id": report.ask_id,
+            "synthesizer": report.synthesizer_id,
+            "final_answer": report.final_answer,
+            "total_tokens": report.total_tokens,
+            "total_cost_usd": round(report.total_cost_usd, 6),
+            "report_dir": str(outdir),
+            "error": report.error,
+        }, indent=2))
+    else:
+        print(f"\n--- Synthesized Answer (by {report.synthesizer_id}) ---\n")
+        print(report.final_answer)
+        print(f"\n[tokens: {report.total_tokens} | est. cost: ${report.total_cost_usd:.6f} | report: {outdir}]")
+
+    return 0 if report.final_answer else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     load_dotenv(Path.cwd() / ".env")
     parser = _build_parser()
@@ -1116,6 +1229,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_collab(args)
     if args.command == "init":
         return _cmd_init(args)
+    if args.command == "ask":
+        return _cmd_ask(args)
 
     parser.print_help()
     return 1

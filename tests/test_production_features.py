@@ -109,7 +109,7 @@ def test_context_budget_respects_small_window():
         cost_tier="free", context_window=128000,
     )
     assert context_budget_for(small) < 20000
-    assert context_budget_for(large) == 60000
+    assert context_budget_for(large) > 200000
 
 
 def test_google_backend_passes_max_output_tokens(monkeypatch):

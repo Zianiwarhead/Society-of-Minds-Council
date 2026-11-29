@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import random
+import re
 import shutil
 import subprocess
 import time
@@ -67,7 +69,7 @@ def build_prompt(task_description: str, file_context: Dict[str, str]) -> str:
         "CONTEXT FILES (current contents):",
     ]
     for path, content in file_context.items():
-        parts += [f"--- {path} ---", content[:12000], ""]
+        parts += [f"--- {path} ---", content, ""]
     parts += [
         "INSTRUCTIONS:",
         "Propose the change as a unified diff (git format, `--- a/...` / `+++ b/...`).",
@@ -77,20 +79,66 @@ def build_prompt(task_description: str, file_context: Dict[str, str]) -> str:
     return "\n".join(parts)
 
 
-def build_create_prompt(task_description: str, filename: str) -> str:
-    """Assemble a greenfield prompt: the model writes a whole file, not a
-    diff. Output contract is one fenced code block so the harness can save
-    + verify it in isolation."""
-    return "\n".join([
-        f"TASK: {task_description}",
-        "",
+_EXT_TO_LANG = {
+    ".py": "python",
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".jsx": "jsx",
+    ".go": "go",
+    ".rs": "rust",
+    ".sh": "bash",
+    ".sql": "sql",
+    ".html": "html",
+    ".css": "css",
+    ".json": "json",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".md": "markdown",
+}
+
+
+def build_create_prompt(
+    task_description: str,
+    filename: str,
+    multi_file: bool = False,
+) -> str:
+    """Assemble a greenfield prompt: the model writes whole file(s), not a
+    diff. Adapts language hints from `filename` and supports multi-file
+    scaffolding when `multi_file=True`."""
+    ext = Path(filename).suffix.lower()
+    lang = _EXT_TO_LANG.get(ext, "")
+    fence = f"```{lang}" if lang else "```"
+
+    if multi_file:
+        return "\n".join([
+            f"TASK: {task_description}",
+            "",
+            f"Write a complete, runnable implementation (entry file: {filename}).",
+            "You may create multiple files (including tests or helper modules).",
+            "For EACH file, output a header line `=== FILE: <relative/path> ===`",
+            f"immediately followed by a fenced code block ({fence} ... ```).",
+            "Rules:",
+            "- Keep all paths relative (no leading `/` or `..`).",
+            "- Code must parse/compile and run cleanly.",
+            "- Output ONLY the file headers and fenced code blocks.",
+        ])
+
+    rules = [
         f"Write a complete, runnable file named {filename}.",
         "Rules:",
-        "- Use only the Python standard library unless the task says otherwise.",
-        "- The file must parse and import cleanly (it will be checked).",
-        "- Output ONLY the file contents inside a single fenced code block",
-        "  (```python ... ```), no explanation before or after.",
-    ])
+    ]
+    if ext == ".py":
+        rules.append("- Use only the Python standard library unless the task says otherwise.")
+        rules.append("- The file must parse and import cleanly (it will be checked).")
+    else:
+        rules.append("- Keep dependencies minimal and ensure the file is valid and complete.")
+    rules.append(
+        f"- Output ONLY the file contents inside a single fenced code block "
+        f"({fence} ... ```), no explanation before or after."
+    )
+    return "\n".join([f"TASK: {task_description}", "", *rules])
 
 
 def build_review_prompt(task_description: str, filename: str, peer_code: str,
@@ -181,6 +229,65 @@ def extract_code_block(text: str) -> Optional[str]:
     return None
 
 
+_FILE_HEADER_RE = re.compile(
+    r"^===\s*FILE:\s*(.+?)\s*===\s*$", re.MULTILINE
+)
+_FENCE_WITH_PATH_RE = re.compile(
+    r"```(?:[a-zA-Z0-9_+-]+:)?([^\s`\n]*[/\\\.][^\s`\n]*)\s*\n(.*?)```",
+    re.DOTALL,
+)
+
+
+def _safe_rel_path(raw: str) -> Optional[str]:
+    """Normalize a model-emitted relative file path; reject escapes or absolute paths."""
+    cleaned = raw.strip().strip("`'\"").replace("\\", "/")
+    if not cleaned or cleaned.startswith("/"):
+        return None
+    norm = posixpath.normpath(cleaned)
+    if norm in ("", ".") or norm.startswith("..") or "/../" in norm:
+        return None
+    if len(norm) >= 2 and norm[1] == ":":  # Windows drive letter
+        return None
+    return norm
+
+
+def extract_files(text: str, default_filename: str) -> Dict[str, str]:
+    """Extract one or more files from a model response.
+
+    Supports:
+    1. `=== FILE: relative/path.py ===` headers followed by a fenced block.
+    2. Fenced blocks with a path tag like ```` ```python:app.py ````.
+    3. Single-file fallback via `extract_code_block(text)` -> `{default_filename: code}`.
+    """
+    files: Dict[str, str] = {}
+    headers = list(_FILE_HEADER_RE.finditer(text))
+    if headers:
+        for idx, match in enumerate(headers):
+            rel = _safe_rel_path(match.group(1))
+            start = match.end()
+            end = headers[idx + 1].start() if idx + 1 < len(headers) else len(text)
+            chunk = text[start:end]
+            code = extract_code_block(chunk)
+            if rel and code:
+                files[rel] = code
+        if files:
+            return files
+
+    for match in _FENCE_WITH_PATH_RE.finditer(text):
+        rel = _safe_rel_path(match.group(1))
+        code = match.group(2).rstrip("\n")
+        if rel and code.strip():
+            files[rel] = code
+    if files:
+        return files
+
+    single = extract_code_block(text)
+    if single:
+        safe_default = _safe_rel_path(Path(default_filename).name) or Path(default_filename).name
+        return {safe_default: single}
+    return {}
+
+
 def extract_diff(text: str) -> Optional[str]:
     """Pull the first ```diff ... ``` block out of a response. Returns None
     if no fenced block exists (model chatted instead of diffing)."""
@@ -232,8 +339,8 @@ def call_model(model, prompt: str, timeout_seconds: int = 120,
     Together, ...) | anthropic (native Messages API) | google (native
     GenerateContent API) | opencode (local CLI, owns its own auth).
 
-    `max_tokens` caps the output size. 4096 is a safe default for
-    bake-off outputs; raise it for tasks that may need longer responses.
+    `max_tokens` defaults to 4096 for direct `call_model` calls; fan-outs
+    (`safe_call`) default to 16384, and `model.max_output_tokens` overrides both.
     """
     effective_max_tokens = getattr(model, "max_output_tokens", None) or max_tokens
     backend = getattr(model, "backend", "openrouter")
@@ -551,12 +658,13 @@ def call_opencode(model, prompt: str, timeout_seconds: int = 180,
 
 
 def safe_call(model, prompt: str, timeout_seconds: int = 120,
-              workdir: Optional[Path] = None) -> ExecutorResult:
+              workdir: Optional[Path] = None,
+              max_tokens: int = 16384) -> ExecutorResult:
     """Like `call_model` but returns a failed result instead of raising —
     the compare harness must record per-model failures, not abort."""
     started = time.monotonic()
     try:
-        return call_model(model, prompt, timeout_seconds, workdir=workdir)
+        return call_model(model, prompt, timeout_seconds, workdir=workdir, max_tokens=max_tokens)
     except ExecutorError as exc:
         return ExecutorResult(model_id=model.id, text="", error=str(exc),
                               latency_seconds=time.monotonic() - started)

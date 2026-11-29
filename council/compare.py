@@ -25,8 +25,8 @@ from council.registry import ModelEntry
 from council.task import Task
 from council.verifier import run_verifier
 
-MAX_CONTEXT_FILES = 10
-MAX_TOTAL_CONTEXT_CHARS = 60000
+MAX_CONTEXT_FILES = 20
+MAX_TOTAL_CONTEXT_CHARS = 400000
 
 
 @dataclass
@@ -217,15 +217,59 @@ def _fresh_copy(project_dir: Path) -> Path:
     return tmpdir
 
 
+def _verify_create_result(model: ModelEntry, res, filename: str,
+                          project_dir: Path, config: CouncilConfig) -> CompareRow:
+    if not res.ok:
+        return CompareRow(
+            model.id, model.cost_tier, False, False, None, error=res.error)
+    files = _executor.extract_files(res.text, filename)
+    if not files:
+        return CompareRow(
+            model.id, model.cost_tier, True, False, None,
+            latency_seconds=res.latency_seconds,
+            prompt_tokens=res.prompt_tokens,
+            completion_tokens=res.completion_tokens,
+            est_cost_usd=res.estimated_cost_usd(
+                model.cost_per_1k_input, model.cost_per_1k_output))
+    tmpdir = _fresh_copy(project_dir)
+    try:
+        for rel_path, content in files.items():
+            target = (tmpdir / rel_path).resolve()
+            if tmpdir.resolve() not in target.parents:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                content if content.endswith("\n") else content + "\n",
+                encoding="utf-8",
+            )
+        workdir = ((tmpdir / config.working_dir).resolve()
+                   if config.working_dir != "." else tmpdir)
+        vreport = run_verifier(config, workdir)
+        failing = vreport.failing_step()
+        err = None
+        if failing is not None:
+            err = (failing.stderr or failing.stdout or failing.error or "")[:300]
+        return CompareRow(
+            model.id, model.cost_tier, True, True, vreport.overall_pass,
+            verify_error=vreport.verify_error,
+            latency_seconds=res.latency_seconds,
+            prompt_tokens=res.prompt_tokens,
+            completion_tokens=res.completion_tokens,
+            est_cost_usd=res.estimated_cost_usd(
+                model.cost_per_1k_input, model.cost_per_1k_output),
+            error=err or None)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def run_create(models: List[ModelEntry], filename: str, task_description: str,
                project_dir: Path, config: CouncilConfig, prompt: str,
                timeout_seconds: int = 180,
                max_workers: int = 4,
-               on_progress: Optional[Callable[[str], None]] = None) -> CompareReport:
-    """Greenfield bake-off: each model writes a whole file. The file is
-    saved into an isolated temp copy of the project and the verifier runs
-    there (e.g. `python -m py_compile <file>`). A response with no code
-    block is NO_DIFF, not a verifier failure."""
+               on_progress: Optional[Callable[[str], None]] = None,
+               first_pass: bool = False) -> CompareReport:
+    """Greenfield bake-off: each model writes whole file(s). Saved into
+    an isolated temp copy of the project and verified there."""
     compare_id = (datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
                   + "-" + uuid.uuid4().hex[:6])
     report = CompareReport(compare_id=compare_id, task_description=task_description)
@@ -237,74 +281,86 @@ def run_create(models: List[ModelEntry], filename: str, task_description: str,
             return m, _executor.safe_call(m, prompt, timeout_seconds,
                                           workdir=project_dir)
 
-    calls: Dict[str, object] = {}
+    rows_by_id: Dict[str, CompareRow] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_call, m): m for m in models}
         done_count = 0
         for fut in as_completed(futures):
             model, res = fut.result()
             done_count += 1
-            calls[model.id] = (model, res)
             report.raw_responses[model.id] = res.text if res.ok else ""
+            row = _verify_create_result(model, res, filename, project_dir, config)
+            rows_by_id[model.id] = row
             if on_progress:
-                status = f"{res.latency_seconds:.1f}s" if res.ok else f"ERR: {(res.error or '')[:60]}"
-                on_progress(f"  [{done_count}/{total}] {model.id} ({status})")
+                on_progress(f"  [{done_count}/{total}] {model.id} -> {row.verdict} ({res.latency_seconds:.1f}s)")
+            if first_pass and row.verdict == "PASS":
+                for pending in futures:
+                    pending.cancel()
+                break
 
     for model in models:
-        _, res = calls[model.id]
-        if not res.ok:
-            report.rows.append(CompareRow(
-                model.id, model.cost_tier, False, False, None, error=res.error))
-            continue
-        code = _executor.extract_code_block(res.text)
-        if not code:
-            report.rows.append(CompareRow(
-                model.id, model.cost_tier, True, False, None,
-                latency_seconds=res.latency_seconds,
-                prompt_tokens=res.prompt_tokens,
-                completion_tokens=res.completion_tokens,
-                est_cost_usd=res.estimated_cost_usd(
-                    model.cost_per_1k_input, model.cost_per_1k_output)))
-            continue
-        tmpdir = _fresh_copy(project_dir)
-        try:
-            target = tmpdir / Path(filename).name  # basename only: never escape tmp
-            target.write_text(code if code.endswith("\n") else code + "\n",
-                              encoding="utf-8")
-            workdir = ((tmpdir / config.working_dir).resolve()
-                       if config.working_dir != "." else tmpdir)
-            vreport = run_verifier(config, workdir)
-            failing = vreport.failing_step()
-            err = None
-            if failing is not None:
-                err = (failing.stderr or failing.stdout or failing.error or "")[:300]
-            report.rows.append(CompareRow(
-                model.id, model.cost_tier, True, True, vreport.overall_pass,
-                verify_error=vreport.verify_error,
+        if model.id in rows_by_id:
+            report.rows.append(rows_by_id[model.id])
+    return report
+
+
+def _verify_diff_result(model: ModelEntry, res, project_dir: Path,
+                        config: CouncilConfig) -> CompareRow:
+    if not res.ok:
+        return CompareRow(
+            model.id, model.cost_tier, False, False, None, error=res.error)
+    diff = _executor.extract_diff(res.text)
+    if not diff:
+        return CompareRow(
+            model.id, model.cost_tier, True, False, None,
+            latency_seconds=res.latency_seconds,
+            prompt_tokens=res.prompt_tokens,
+            completion_tokens=res.completion_tokens,
+            est_cost_usd=res.estimated_cost_usd(
+                model.cost_per_1k_input, model.cost_per_1k_output))
+    tmpdir = _fresh_copy(project_dir)
+    try:
+        apply_err = _apply_diff(tmpdir, diff)
+        if apply_err is not None:
+            return CompareRow(
+                model.id, model.cost_tier, True, True, False,
                 latency_seconds=res.latency_seconds,
                 prompt_tokens=res.prompt_tokens,
                 completion_tokens=res.completion_tokens,
                 est_cost_usd=res.estimated_cost_usd(
                     model.cost_per_1k_input, model.cost_per_1k_output),
-                error=err or None))
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-    return report
+                error=f"diff did not apply: {apply_err}")
+        workdir = (tmpdir / config.working_dir).resolve() if config.working_dir != "." else tmpdir
+        vreport = run_verifier(config, workdir)
+        failing = vreport.failing_step()
+        err = None
+        if failing is not None:
+            err = (failing.stderr or failing.stdout or failing.error or "")[:300]
+        return CompareRow(
+            model.id, model.cost_tier, True, True, vreport.overall_pass,
+            verify_error=vreport.verify_error,
+            latency_seconds=res.latency_seconds,
+            prompt_tokens=res.prompt_tokens,
+            completion_tokens=res.completion_tokens,
+            est_cost_usd=res.estimated_cost_usd(
+                model.cost_per_1k_input, model.cost_per_1k_output),
+            error=err or None)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def run_compare(models: List[ModelEntry], task: Task, project_dir: Path,
                config: CouncilConfig, prompt: str,
                timeout_seconds: int = 120,
                max_workers: int = 4,
-               on_progress: Optional[Callable[[str], None]] = None) -> CompareReport:
+               on_progress: Optional[Callable[[str], None]] = None,
+               first_pass: bool = False) -> CompareReport:
     compare_id = (datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
                   + "-" + uuid.uuid4().hex[:6])
     report = CompareReport(compare_id=compare_id, task_description=task.description)
     workers = max(1, min(len(models), max_workers))
     total = len(models)
 
-    # Parallel fan-out for the network-bound calls, then apply + verify
-    # each response in an isolated temp copy (CPU-bound, fast).
     def _prompt_for(m: ModelEntry) -> str:
         budget = context_budget_for(m)
         if budget < MAX_TOTAL_CONTEXT_CHARS:
@@ -317,67 +373,26 @@ def run_compare(models: List[ModelEntry], task: Task, project_dir: Path,
             return m, _executor.safe_call(m, _prompt_for(m), timeout_seconds,
                                           workdir=project_dir)
 
-    calls: Dict[str, object] = {}
+    rows_by_id: Dict[str, CompareRow] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_call, m): m for m in models}
         done_count = 0
         for fut in as_completed(futures):
             model, res = fut.result()
             done_count += 1
-            calls[model.id] = (model, res)
             report.raw_responses[model.id] = res.text if res.ok else ""
+            row = _verify_diff_result(model, res, project_dir, config)
+            rows_by_id[model.id] = row
             if on_progress:
-                status = f"{res.latency_seconds:.1f}s" if res.ok else f"ERR: {(res.error or '')[:60]}"
-                on_progress(f"  [{done_count}/{total}] {model.id} ({status})")
+                on_progress(f"  [{done_count}/{total}] {model.id} -> {row.verdict} ({res.latency_seconds:.1f}s)")
+            if first_pass and row.verdict == "PASS":
+                for pending in futures:
+                    pending.cancel()
+                break
 
     for model in models:
-        _, res = calls[model.id]
-        if not res.ok:
-            report.rows.append(CompareRow(
-                model.id, model.cost_tier, False, False, None, error=res.error))
-            continue
-        # Reuse the already-fetched response: verify inline (CPU-bound, fast).
-        diff = _executor.extract_diff(res.text)
-        if not diff:
-            report.rows.append(CompareRow(
-                model.id, model.cost_tier, True, False, None,
-                latency_seconds=res.latency_seconds,
-                prompt_tokens=res.prompt_tokens,
-                completion_tokens=res.completion_tokens,
-                est_cost_usd=res.estimated_cost_usd(
-                    model.cost_per_1k_input, model.cost_per_1k_output)))
-            continue
-        # Apply + verify in an isolated temp copy (use shared _fresh_copy helper).
-        tmpdir = _fresh_copy(project_dir)
-        try:
-            apply_err = _apply_diff(tmpdir, diff)
-            if apply_err is not None:
-                report.rows.append(CompareRow(
-                    model.id, model.cost_tier, True, True, False,
-                    latency_seconds=res.latency_seconds,
-                    prompt_tokens=res.prompt_tokens,
-                    completion_tokens=res.completion_tokens,
-                    est_cost_usd=res.estimated_cost_usd(
-                        model.cost_per_1k_input, model.cost_per_1k_output),
-                    error=f"diff did not apply: {apply_err}"))
-                continue
-            workdir = (tmpdir / config.working_dir).resolve() if config.working_dir != "." else tmpdir
-            vreport = run_verifier(config, workdir)
-            failing = vreport.failing_step()
-            err = None
-            if failing is not None:
-                err = (failing.stderr or failing.stdout or failing.error or "")[:300]
-            report.rows.append(CompareRow(
-                model.id, model.cost_tier, True, True, vreport.overall_pass,
-                verify_error=vreport.verify_error,
-                latency_seconds=res.latency_seconds,
-                prompt_tokens=res.prompt_tokens,
-                completion_tokens=res.completion_tokens,
-                est_cost_usd=res.estimated_cost_usd(
-                    model.cost_per_1k_input, model.cost_per_1k_output),
-                error=err or None))
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        if model.id in rows_by_id:
+            report.rows.append(rows_by_id[model.id])
     return report
 
 

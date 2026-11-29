@@ -39,15 +39,21 @@ from council.verifier import run_verifier
 MAX_INTERACTIVE_ROUNDS = 5
 
 
-def _verify_code(code: str, filename: str, project_dir: Path,
-                 config: CouncilConfig) -> tuple[bool, bool, Optional[str]]:
-    """Save code into a temp project copy, run the verifier there.
+def _verify_files(files: Dict[str, str], project_dir: Path,
+                  config: CouncilConfig) -> tuple[bool, bool, Optional[str]]:
+    """Save one or more files into a temp project copy, run the verifier there.
     Returns (overall_pass, verify_error, notes)."""
     tmpdir = _fresh_copy(project_dir)
     try:
-        target = tmpdir / Path(filename).name
-        target.write_text(code if code.endswith("\n") else code + "\n",
-                          encoding="utf-8")
+        for rel_path, content in files.items():
+            target = (tmpdir / rel_path).resolve()
+            if tmpdir.resolve() not in target.parents:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                content if content.endswith("\n") else content + "\n",
+                encoding="utf-8",
+            )
         workdir = ((tmpdir / config.working_dir).resolve()
                    if config.working_dir != "." else tmpdir)
         report = run_verifier(config, workdir)
@@ -61,6 +67,18 @@ def _verify_code(code: str, filename: str, project_dir: Path,
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _verify_code(code: str, filename: str, project_dir: Path,
+                 config: CouncilConfig) -> tuple[bool, bool, Optional[str]]:
+    """Save code into a temp project copy, run the verifier there."""
+    return _verify_files({Path(filename).name: code}, project_dir, config)
+
+
+def _format_multi_file_bundle(files: Dict[str, str]) -> str:
+    return "\n\n".join(
+        f"=== FILE: {rel} ===\n```\n{body}\n```" for rel, body in files.items()
+    )
+
+
 def _row_for(model: ModelEntry, res, filename: str, project_dir: Path,
              config: CouncilConfig) -> Tuple[CompareRow, Optional[str]]:
     """Verify one response, build its scoreboard row. Returns (row, code)."""
@@ -68,8 +86,8 @@ def _row_for(model: ModelEntry, res, filename: str, project_dir: Path,
         return CompareRow(
             model.id, model.cost_tier, False, False, None,
             error=res.error), None
-    code = _executor.extract_code_block(res.text)
-    if not code:
+    files = _executor.extract_files(res.text, filename)
+    if not files:
         return CompareRow(
             model.id, model.cost_tier, True, False, None,
             latency_seconds=res.latency_seconds,
@@ -77,7 +95,12 @@ def _row_for(model: ModelEntry, res, filename: str, project_dir: Path,
             completion_tokens=res.completion_tokens,
             est_cost_usd=res.estimated_cost_usd(
                 model.cost_per_1k_input, model.cost_per_1k_output)), None
-    passed, verr, notes = _verify_code(code, filename, project_dir, config)
+    passed, verr, notes = _verify_files(files, project_dir, config)
+    code_repr = (
+        next(iter(files.values()))
+        if len(files) == 1
+        else _format_multi_file_bundle(files)
+    )
     return CompareRow(
         model.id, model.cost_tier, True, True, passed,
         verify_error=verr,
@@ -86,7 +109,7 @@ def _row_for(model: ModelEntry, res, filename: str, project_dir: Path,
         completion_tokens=res.completion_tokens,
         est_cost_usd=res.estimated_cost_usd(
             model.cost_per_1k_input, model.cost_per_1k_output),
-        error=notes or None), code
+        error=notes or None), code_repr
 
 
 def _fan_out(models: List[ModelEntry], prompts: Dict[str, str],

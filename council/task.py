@@ -2,6 +2,8 @@
 pipeline consumes. See spec Section 2 (Task Ingestion)."""
 from __future__ import annotations
 
+import ast
+import re
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -112,11 +114,63 @@ def _collect_diff_mode(ref: str, cwd: Path):
     return diff_text, target_paths, len(target_paths), lines_changed
 
 
-def _detect_cross_file_dependencies(target_paths: list) -> bool:
-    """Cheap heuristic for the classifier (Section 6): touching more than one
-    file at once counts as cross-file until real import-graph analysis
-    replaces this. Deliberately dumb — see the classifier's design notes."""
-    return len(target_paths) > 1
+_JS_IMPORT_RE = re.compile(
+    r"""(?:import\s+.*?\s+from\s+['"](\.[^'"]+)['"]|require\(\s*['"](\.[^'"]+)['"]\s*\))"""
+)
+
+
+def _python_local_imports(path: Path, cwd: Path) -> bool:
+    """Return True if a Python file imports any module that exists locally under `cwd`."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return False
+
+    modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                return True  # explicit relative import -> cross-file
+            if node.module:
+                modules.append(node.module)
+
+    for mod in modules:
+        top = mod.split(".")[0]
+        rel = mod.replace(".", "/")
+        if (
+            (cwd / f"{rel}.py").is_file()
+            or (cwd / rel / "__init__.py").is_file()
+            or (cwd / f"{top}.py").is_file()
+            or (cwd / top / "__init__.py").is_file()
+        ):
+            return True
+    return False
+
+
+def _detect_cross_file_dependencies(target_paths: list, cwd: Optional[Path] = None) -> bool:
+    """Detect cross-file dependencies via file count and AST/import-graph analysis."""
+    if len(target_paths) > 1:
+        return True
+    if not target_paths or cwd is None:
+        return False
+
+    p = Path(target_paths[0])
+    if not p.is_absolute():
+        p = cwd / p
+    if not p.is_file():
+        return False
+
+    if p.suffix == ".py":
+        return _python_local_imports(p, cwd)
+    if p.suffix in (".js", ".jsx", ".ts", ".tsx", ".mjs"):
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return bool(_JS_IMPORT_RE.search(text))
+    return False
 
 
 def build_task(
@@ -163,7 +217,7 @@ def build_task(
         diff=diff_text,
         files_touched=files_touched,
         lines_changed=lines_changed,
-        cross_file_dependencies=_detect_cross_file_dependencies(target_paths),
+        cross_file_dependencies=_detect_cross_file_dependencies(target_paths, cwd),
         is_retry=retry_count > 0,
         retry_count=retry_count,
         verifier_command=verifier_command,

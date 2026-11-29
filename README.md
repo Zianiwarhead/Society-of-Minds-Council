@@ -27,16 +27,18 @@ sandbox:
 ```
 
 ## Layout
-- `council/task.py`      — task ingestion (path mode + diff mode → `Task` object)
+- `council/task.py`      — task ingestion + AST/import-graph cross-file analysis
 - `council/config.py`    — loads `.council.yaml` (verify steps, sandbox settings)
 - `council/env.py`       — stdlib-only `.env` auto-loader (never overwrites real env vars)
 - `council/registry.py`  — loads `models.yaml` overrides (small: your deltas only)
 - `council/discovery.py` — live catalog cache + merge (`models sync`, `--live`)
-- `council/executor.py`  — OpenRouter, OpenAI-compatible, Anthropic, Google & OpenCode backends
+- `council/scores.py`    — empirical pass/fail + latency tracker (`measured-scores.json`)
+- `council/executor.py`  — OpenRouter, OpenAI-compatible, Anthropic, Google & OpenCode backends (up to 16k output tokens, multi-language & multi-file extraction)
 - `council/ratelimit.py` — per-key token-bucket + `max_concurrent` semaphore pacing
-- `council/compare.py`   — bake-off harness (`.gitignore`-aware temp copies, context-window budget, scoreboard)
-- `council/collab.py`    — council harness (create + fix modes: write → review → revise, you directing)
-- `council/cli.py`       — `init` / `run` / `models` / `compare` / `collab` entry points (`--version`, `--dry-run`, `--sandbox`, `--json`)
+- `council/compare.py`   — bake-off harness (`.gitignore`-aware temp copies, dynamic context budget up to 400k chars, `--first-pass` early cancel, scoreboard)
+- `council/collab.py`    — council harness (create + scaffold + fix modes: write → review → revise, you directing)
+- `council/synthesize.py` — general-purpose frontier council (`council ask`: answer → critique → synthesize)
+- `council/cli.py`       — `init` / `run` / `ask` / `models` / `compare` / `collab` entry points (`--version`, `--dry-run`, `--sandbox`, `--json`)
 - `examples/verify_game.py` — boot-check verifier for GUI bake-offs (parses ≠ runs)
 - `tests/`               — pytest suite (`pytest tests/ -q`)
 
@@ -83,7 +85,18 @@ greenfield (`--create`) and fix (`<path>`) modes:
 
 ```
 council collab --create game.py --task "..." --models "a,b" --live
+council collab --create app.py --scaffold --task "build CLI + pytest suite" --models "a,b" --live
 council collab src/login.py --task "fix the off-by-one" --models "a,b" --live
+```
+
+## General-purpose frontier council (`council ask`)
+Not every task is a code diff. `council ask` runs a 3-phase council
+(answer → peer critique → synthesize) on **any** prompt—architecture,
+research, debugging, planning, or automation—without needing `.council.yaml`:
+
+```
+council ask "Design a zero-downtime Postgres migration strategy" --tier free --live
+council ask "Summarize risks and action items" --file spec.md --models "a,b,c" --json
 ```
 
 Round 1: everyone writes. Round 2: everyone reviews every peer's code
