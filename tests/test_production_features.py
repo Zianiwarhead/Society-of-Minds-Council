@@ -227,3 +227,18 @@ def test_task_post_init_validation():
             files_touched=-1, lines_changed=0, cross_file_dependencies=False,
             is_retry=False, retry_count=0, verifier_command=None, created_at="now",
         )
+
+
+def test_council_init_scaffolds_and_skips_existing(tmp_path: Path, capsys):
+    code = main(["init", "--project-dir", str(tmp_path)])
+    assert code == 0
+    assert (tmp_path / ".council.yaml").is_file()
+    assert (tmp_path / "models.yaml").is_file()
+    assert (tmp_path / ".env").is_file()
+
+    # Re-running without --force skips existing files
+    (tmp_path / ".env").write_text("OPENROUTER_API_KEY=keep-me\n", encoding="utf-8")
+    code2 = main(["init", "--project-dir", str(tmp_path)])
+    assert code2 == 0
+    assert "keep-me" in (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "skipped" in capsys.readouterr().out

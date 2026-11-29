@@ -4,17 +4,14 @@ Free models race (`compare`), then build on each other (`collab`), while
 automated checks plus your judgment pick what survives. Bring your own
 keys; every run costs $0 until you invite a paid mind.
 
-## 5-minute quickstart
+## 1-minute quickstart
 ```
-pip install pyyaml
-copy models.yaml.example models.yaml   # your overrides (small file, deltas only)
-copy .env.example .env                 # then fill in keys (never commit it)
+pip install -e .
+council init                           # creates .council.yaml, models.yaml, .env (auto-loaded)
+# fill in OPENROUTER_API_KEY in .env (never commit it)
 
-# Windows cmd:
-set OPENROUTER_API_KEY=...
-
-python -m council.cli models sync --provider openrouter   # live catalog -> cache
-python -m council.cli compare calc.py --task "fix add()" --tier free --live
+council models sync --provider openrouter   # live catalog -> cache
+council compare calc.py --task "fix add()" --tier free --live
 ```
 
 Minimal `.council.yaml` in your project root (this is the referee):
@@ -24,19 +21,22 @@ verify:
     run: "pytest tests/ -q"
     required: true
 sandbox:
+  enabled: false     # set true (or pass --sandbox) to run verify inside Docker
   image: "python:3.11-slim"
+# max_paid_attempts: 1   # optional: escalate across multiple paid models
 ```
 
 ## Layout
 - `council/task.py`      — task ingestion (path mode + diff mode → `Task` object)
 - `council/config.py`    — loads `.council.yaml` (verify steps, sandbox settings)
+- `council/env.py`       — stdlib-only `.env` auto-loader (never overwrites real env vars)
 - `council/registry.py`  — loads `models.yaml` overrides (small: your deltas only)
 - `council/discovery.py` — live catalog cache + merge (`models sync`, `--live`)
-- `council/executor.py`  — OpenRouter + OpenCode backends (stdlib only, BYOK via env)
-- `council/ratelimit.py`  — per-key token-bucket pacing for the fan-outs (set `rate_limit_rpm` in models.yaml; fallback 20)
-- `council/compare.py`   — bake-off harness (fan-out, isolated verify, scoreboard)
-- `council/collab.py`    — council harness (write → review → revise, you directing)
-- `council/cli.py`       — `run` / `models` / `compare` / `collab` entry points
+- `council/executor.py`  — OpenRouter, OpenAI-compatible, Anthropic, Google & OpenCode backends
+- `council/ratelimit.py` — per-key token-bucket + `max_concurrent` semaphore pacing
+- `council/compare.py`   — bake-off harness (`.gitignore`-aware temp copies, context-window budget, scoreboard)
+- `council/collab.py`    — council harness (create + fix modes: write → review → revise, you directing)
+- `council/cli.py`       — `init` / `run` / `models` / `compare` / `collab` entry points (`--version`, `--dry-run`, `--sandbox`, `--json`)
 - `examples/verify_game.py` — boot-check verifier for GUI bake-offs (parses ≠ runs)
 - `tests/`               — pytest suite (`pytest tests/ -q`)
 
@@ -51,32 +51,39 @@ sandbox:
 
 Nothing is auto-applied by default: a passing diff goes to
 `.council/runs/<task-id>/final.diff` for your review. Pass `--apply`
-to land it directly. `--timeout` sets the per-model call budget.
+to land it directly, `--dry-run` to preview routing/verify without
+spending tokens, and `--timeout` to set the per-model call budget.
 
-No Docker sandbox yet — the verifier runs on host, and every attempt
-verifies in temp copies (never your tree). The council is only as smart
-as its verifier: a trivial check grades formatting, a behavioral check
-grades the fix. Parses ≠ runs (see `examples/verify_game.py`).
+Every attempt verifies in `.gitignore`-aware temp copies (never your
+tree). Enable Docker isolation by setting `sandbox.enabled: true` in
+`.council.yaml` or passing `--sandbox` (`--network none`, memory/CPU
+caps). The council is only as smart as its verifier: a trivial check
+grades formatting, a behavioral check grades the fix. Parses ≠ runs
+(see `examples/verify_game.py`).
 
 ## Bake-off (`council compare`)
 Same prompt to N models: fix mode (diffs applied + verified) or create
 mode (whole files, e.g. games):
 
 ```
-python -m council.cli compare src/login.py --task "fix the off-by-one" --tier free --live
-python -m council.cli compare --create game.py --task "write tetris in tkinter" --models "a,b" --live --timeout 300
+council compare src/login.py --task "fix the off-by-one" --tier free --live
+council compare --create game.py --task "write tetris in tkinter" --models "a,b" --live --timeout 300
+council compare src/login.py --task "fix bug" --json   # CI-friendly JSON output
 ```
 
-Prints a scoreboard (verdict / latency / tokens / est. cost) and writes
-`.council/compares/<id>/` with `summary.md`, `summary.json`, and each
-model's raw response. Verdicts: `PASS` / `FAIL` / `NO_DIFF` (chatted
-instead of diffing) / `CALL_FAIL` / `VERIFY_ERROR`.
+Prints live progress and a scoreboard (verdict / latency / tokens / est.
+cost) and writes `.council/compares/<id>/` with `summary.md`,
+`summary.json`, and each model's raw response. Verdicts: `PASS` /
+`FAIL` / `NO_DIFF` (chatted instead of diffing) / `CALL_FAIL` /
+`VERIFY_ERROR`.
 
 ## Council mode (`council collab`)
-Minds racing (compare) vs. minds talking (collab):
+Minds racing (`compare`) vs. minds talking (`collab`). Works in both
+greenfield (`--create`) and fix (`<path>`) modes:
 
 ```
-python -m council.cli collab --create game.py --task "..." --models "a,b" --live
+council collab --create game.py --task "..." --models "a,b" --live
+council collab src/login.py --task "fix the off-by-one" --models "a,b" --live
 ```
 
 Round 1: everyone writes. Round 2: everyone reviews every peer's code

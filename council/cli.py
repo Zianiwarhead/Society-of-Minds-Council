@@ -348,6 +348,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Emit the scoreboard summary as JSON to stdout (progress goes to stderr).",
     )
 
+    init_cmd = subparsers.add_parser(
+        "init",
+        help="Scaffold .council.yaml, models.yaml, and .env in the project directory.",
+    )
+    init_cmd.add_argument(
+        "--project-dir",
+        default=".",
+        metavar="PATH",
+        help="Target project directory. Defaults to the current directory.",
+    )
+    init_cmd.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing config files.",
+    )
+
     return parser
 
 
@@ -1011,6 +1027,80 @@ def _cmd_collab(args: argparse.Namespace) -> int:
     return 0 if any(r.verdict == "PASS" for r in report.rows) else 1
 
 
+def _detect_verify_cmd(project_dir: Path) -> str:
+    if (project_dir / "package.json").is_file():
+        return "npm test"
+    if (project_dir / "Cargo.toml").is_file():
+        return "cargo test"
+    if (project_dir / "go.mod").is_file():
+        return "go test ./..."
+    return "pytest -q"
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    project_dir = Path(args.project_dir).resolve()
+    project_dir.mkdir(parents=True, exist_ok=True)
+    force = getattr(args, "force", False)
+
+    verify_cmd = _detect_verify_cmd(project_dir)
+    council_yaml = project_dir / ".council.yaml"
+    models_yaml = project_dir / "models.yaml"
+    env_file = project_dir / ".env"
+
+    created: List[str] = []
+    skipped: List[str] = []
+
+    if not council_yaml.exists() or force:
+        council_yaml.write_text(
+            f'verify:\n'
+            f'  - name: "test"\n'
+            f'    run: "{verify_cmd}"\n'
+            f'    required: true\n'
+            f'sandbox:\n'
+            f'  enabled: false\n'
+            f'  image: "python:3.11-slim"\n',
+            encoding="utf-8",
+        )
+        created.append(str(council_yaml))
+    else:
+        skipped.append(str(council_yaml))
+
+    if not models_yaml.exists() or force:
+        example = Path(__file__).resolve().parent.parent / "models.yaml.example"
+        if example.is_file():
+            models_yaml.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            models_yaml.write_text(
+                '- id: "nvidia/nemotron-3-nano-30b-a3b:free"\n'
+                '  provider: "openrouter"\n'
+                '  endpoint: "https://openrouter.ai/api/v1/chat/completions"\n'
+                '  api_key_env: "OPENROUTER_API_KEY"\n'
+                '  cost_tier: "free"\n'
+                '  capabilities: ["code_generation"]\n',
+                encoding="utf-8",
+            )
+        created.append(str(models_yaml))
+    else:
+        skipped.append(str(models_yaml))
+
+    if not env_file.exists() or force:
+        env_example = Path(__file__).resolve().parent.parent / ".env.example"
+        if env_example.is_file():
+            env_file.write_text(env_example.read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            env_file.write_text("OPENROUTER_API_KEY=\n", encoding="utf-8")
+        created.append(str(env_file))
+    else:
+        skipped.append(str(env_file))
+
+    for p in created:
+        print(f"created : {p}")
+    for p in skipped:
+        print(f"skipped : {p} (already exists; pass --force to overwrite)")
+    print("\nNext: fill in your API key in .env, then run `council models sync` or `council run ... --dry-run`.")
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     load_dotenv(Path.cwd() / ".env")
     parser = _build_parser()
@@ -1024,6 +1114,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_compare(args)
     if args.command == "collab":
         return _cmd_collab(args)
+    if args.command == "init":
+        return _cmd_init(args)
 
     parser.print_help()
     return 1
