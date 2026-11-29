@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
 import subprocess
 import time
@@ -234,19 +235,26 @@ def call_model(model, prompt: str, timeout_seconds: int = 120,
     `max_tokens` caps the output size. 4096 is a safe default for
     bake-off outputs; raise it for tasks that may need longer responses.
     """
+    effective_max_tokens = getattr(model, "max_output_tokens", None) or max_tokens
     backend = getattr(model, "backend", "openrouter")
     if backend == "opencode":
         return call_opencode(model, prompt, timeout_seconds, retries, workdir)
     if backend == "anthropic":
-        return call_anthropic(model, prompt, timeout_seconds, retries, max_tokens)
+        return call_anthropic(model, prompt, timeout_seconds, retries, effective_max_tokens)
     if backend == "google":
-        return call_google(model, prompt, timeout_seconds, retries)
-    return call_openrouter(model, prompt, timeout_seconds, retries, max_tokens)
+        return call_google(model, prompt, timeout_seconds, retries, effective_max_tokens)
+    return call_openrouter(model, prompt, timeout_seconds, retries, effective_max_tokens)
+
+
+def _backoff_delay(attempt: int) -> float:
+    """Exponential backoff with jitter (attempt is 1-based after increment)."""
+    base = RETRY_DELAY_SECONDS * (2 ** (attempt - 1))
+    return base + random.uniform(0, min(1.0, base * 0.25))
 
 
 def _post_json(req: urllib.request.Request, model_id: str,
                timeout_seconds: int, retries: int):
-    """POST with one retry on transient failures. Returns the parsed
+    """POST with exponential backoff on transient failures. Returns the parsed
     payload. Non-transient HTTP errors raise ExecutorError with the
     provider's message (truncated)."""
     attempt = 0
@@ -258,7 +266,7 @@ def _post_json(req: urllib.request.Request, model_id: str,
             transient = _is_transient(exc)
             if transient and attempt < retries:
                 attempt += 1
-                time.sleep(RETRY_DELAY_SECONDS)
+                time.sleep(_backoff_delay(attempt))
                 continue
             if isinstance(exc, urllib.error.HTTPError):
                 try:
@@ -385,7 +393,8 @@ def call_anthropic(model, prompt: str, timeout_seconds: int = 120,
 
 
 def call_google(model, prompt: str, timeout_seconds: int = 120,
-                retries: int = 1) -> ExecutorResult:
+                retries: int = 1,
+                max_tokens: int = 4096) -> ExecutorResult:
     """Native Google GenerateContent API. `model.endpoint` is the models
     base (`https://generativelanguage.googleapis.com/v1beta/models`);
     the key travels in the x-goog-api-key header, never the URL."""
@@ -396,6 +405,7 @@ def call_google(model, prompt: str, timeout_seconds: int = 120,
     url = f"{model.endpoint.rstrip('/')}/{model.id}:generateContent"
     body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"maxOutputTokens": max_tokens},
     }).encode()
     req = urllib.request.Request(
         url,

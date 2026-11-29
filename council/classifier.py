@@ -122,14 +122,19 @@ class NextStep:
     reason: str = ""
 
 
-def decide_next(task: Task, registry: ModelRegistry, attempts: List[Attempt]) -> NextStep:
+def decide_next(
+    task: Task,
+    registry: ModelRegistry,
+    attempts: List[Attempt],
+    max_paid_attempts: int = 1,
+) -> NextStep:
     """The escalation state machine from Section 6:
 
         NEW -> (free model) -> RUNNING
         RUNNING -> PASS -> DONE
         RUNNING -> FAIL (1st free attempt) -> RUNNING (try another free model)
         RUNNING -> FAIL (2nd free attempt) -> ESCALATED (force paid tier)
-        ESCALATED -> FAIL -> HUMAN_REVIEW (never loop a paid model indefinitely)
+        ESCALATED -> FAIL -> HUMAN_REVIEW (once max_paid_attempts is reached)
 
     A VERIFY_ERROR on the latest attempt short-circuits everything above —
     see Section 3/7: an environment problem isn't evidence the model's code
@@ -146,8 +151,20 @@ def decide_next(task: Task, registry: ModelRegistry, attempts: List[Attempt]) ->
     paid_attempts = [a for a in attempts if registry.get(a.model_id).cost_tier != "free"]
 
     if paid_attempts:
-        # We're already in ESCALATED and the paid attempt just failed —
-        # per spec, this goes straight to human review, no further escalation.
+        if len(paid_attempts) < max_paid_attempts:
+            tried_paid = {a.model_id for a in paid_attempts}
+            pool_paid = [
+                m for m in registry.available(registry.eligible_for(caps, cost_tier="paid"))
+                if m.id not in tried_paid
+            ]
+            if pool_paid:
+                model = max(pool_paid, key=_score_key)
+                return NextStep(
+                    TaskState.ESCALATED,
+                    model=model,
+                    reason=f"retrying with next paid model ({len(paid_attempts)}/{max_paid_attempts})",
+                )
+        # Paid budget exhausted — go straight to human review.
         return NextStep(TaskState.HUMAN_REVIEW, reason="paid-tier attempt failed; not looping a paid model")
 
     if not attempts:

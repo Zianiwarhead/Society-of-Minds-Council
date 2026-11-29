@@ -63,6 +63,12 @@ def _run_git(args: list, cwd: Path) -> str:
     return result.stdout
 
 
+_SKIP_DIRS = frozenset({
+    ".git", ".council", "__pycache__", ".pytest_cache", ".mypy_cache",
+    ".tox", ".venv", "venv", "node_modules", "dist", "build", ".eggs",
+})
+
+
 def _collect_path_mode(path: Path):
     """Path mode: council reads current file(s) as context; no diff exists
     yet — one gets generated later during the drafting phase."""
@@ -72,7 +78,11 @@ def _collect_path_mode(path: Path):
     if path.is_file():
         target_paths = [str(path)]
     else:
-        target_paths = [str(p) for p in path.rglob("*") if p.is_file()]
+        target_paths = sorted(
+            str(p) for p in path.rglob("*")
+            if p.is_file()
+            and not any(part in _SKIP_DIRS for part in p.relative_to(path).parts)
+        )
 
     if not target_paths:
         raise IngestionError(f"no files found under: {path}")

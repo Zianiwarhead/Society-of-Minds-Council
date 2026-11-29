@@ -48,6 +48,7 @@ class ModelEntry:
     latency_class: Optional[str] = None
     rate_limit_rpm: Optional[int] = None
     max_concurrent: Optional[int] = None
+    max_output_tokens: Optional[int] = None
     escalates_to: Optional[str] = None
     last_verified: Optional[str] = None
     backend: str = "openrouter"         # openrouter | opencode
@@ -159,6 +160,7 @@ def _parse_entry(raw: dict) -> ModelEntry:
         latency_class=raw.get("latency_class"),
         rate_limit_rpm=raw.get("rate_limit_rpm"),
         max_concurrent=raw.get("max_concurrent"),
+        max_output_tokens=raw.get("max_output_tokens"),
         escalates_to=raw.get("escalates_to"),
         last_verified=raw.get("last_verified"),
         backend=backend,

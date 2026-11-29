@@ -27,10 +27,11 @@ class SandboxConfig:
     image: Optional[str] = None
     memory: str = "2g"
     cpus: int = 2
+    enabled: bool = False
 
     def is_active(self) -> bool:
         """True when the sandbox will actually be launched (not host-only)."""
-        return self.runtime not in ("none", "host", "")
+        return self.enabled and self.runtime not in ("none", "host", "")
 
 
 @dataclass
@@ -39,6 +40,7 @@ class CouncilConfig:
     timeout_seconds: int = 120
     working_dir: str = "."
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
+    max_paid_attempts: int = 1
 
 
 class ConfigError(Exception):
@@ -78,6 +80,7 @@ def load_config(project_dir: Path) -> CouncilConfig:
         image=sandbox_raw.get("image"),
         memory=resource_limits.get("memory", "2g"),
         cpus=resource_limits.get("cpus", 2),
+        enabled=bool(sandbox_raw.get("enabled", False)),
     )
     if sandbox.runtime == "docker" and not sandbox.image:
         raise ConfigError(
@@ -91,4 +94,5 @@ def load_config(project_dir: Path) -> CouncilConfig:
         timeout_seconds=raw.get("timeout_seconds", 120),
         working_dir=raw.get("working_dir", "."),
         sandbox=sandbox,
+        max_paid_attempts=max(1, int(raw.get("max_paid_attempts", 1))),
     )

@@ -16,7 +16,30 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
-from council.config import CouncilConfig, VerifyStep
+from council.config import CouncilConfig, SandboxConfig, VerifyStep
+
+_SHELL_METACHARS = ("&&", "||", "|", ";", ">", "<", "$(", "`", "*", "?", "~")
+
+
+def _needs_shell(command: str) -> bool:
+    """True when `command` uses shell operators or globs that require shell=True."""
+    return any(tok in command for tok in _SHELL_METACHARS)
+
+
+def _build_docker_cmd(sandbox: SandboxConfig, workdir: Path, command: str) -> List[str]:
+    """Assemble `docker run` arguments for isolated step execution."""
+    mount_mode = "ro" if sandbox.mount.endswith(":ro") else "rw"
+    cmd = [
+        "docker", "run", "--rm",
+        "--memory", str(sandbox.memory),
+        "--cpus", str(sandbox.cpus),
+        "-v", f"{workdir.resolve()}:/workspace:{mount_mode}",
+        "-w", "/workspace",
+    ]
+    if not sandbox.network:
+        cmd += ["--network", "none"]
+    cmd += [sandbox.image or "python:3.11-slim", "sh", "-c", command]
+    return cmd
 
 
 def _executable_missing(command: str) -> bool:
@@ -72,11 +95,41 @@ def run_verifier(config: CouncilConfig, workdir: Path) -> VerifyReport:
 
     for step in config.verify:
         timeout = step.timeout_seconds or config.timeout_seconds
+        use_docker = config.sandbox.is_active() and config.sandbox.runtime == "docker"
+
+        if use_docker and shutil.which("docker") is None:
+            result = StepResult(
+                name=step.name,
+                passed=False,
+                required=step.required,
+                error="docker not found on PATH — install Docker or disable sandbox",
+            )
+            if step.required:
+                verify_error = True
+            results.append(result)
+            if step.required:
+                break
+            continue
+
         try:
+            if use_docker:
+                run_arg = _build_docker_cmd(config.sandbox, workdir, step.run)
+                use_shell = False
+            elif not _needs_shell(step.run):
+                try:
+                    run_arg = shlex.split(step.run, posix=True)
+                    use_shell = False
+                except ValueError:
+                    run_arg = step.run
+                    use_shell = True
+            else:
+                run_arg = step.run
+                use_shell = True
+
             proc = subprocess.run(
-                step.run,
-                cwd=workdir,
-                shell=True,
+                run_arg,
+                cwd=None if use_docker else workdir,
+                shell=use_shell,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -88,6 +141,15 @@ def run_verifier(config: CouncilConfig, workdir: Path) -> VerifyReport:
                 stdout=proc.stdout,
                 stderr=proc.stderr,
             )
+        except FileNotFoundError as exc:
+            result = StepResult(
+                name=step.name,
+                passed=False,
+                required=step.required,
+                error=f"command not found or not executable: {exc}",
+            )
+            if step.required:
+                verify_error = True
         except subprocess.TimeoutExpired as exc:
             result = StepResult(
                 name=step.name,

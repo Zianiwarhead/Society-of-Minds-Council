@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Dict, Optional
+from contextlib import contextmanager
+from typing import Dict, Iterator, Optional
 
 # Used ONLY when nothing in the registry specifies rate_limit_rpm for a
 # given api_key_env. Most free tiers sit somewhere near this, but it's a
@@ -59,6 +60,7 @@ class RateLimiter:
 
     def __init__(self, default_rpm: int = DEFAULT_RPM_FALLBACK):
         self._buckets: Dict[str, _Bucket] = {}
+        self._semaphores: Dict[str, threading.Semaphore] = {}
         self._lock = threading.Lock()
         self._default_rpm = default_rpm
 
@@ -70,12 +72,36 @@ class RateLimiter:
                 self._buckets[key_env] = bucket
             return bucket
 
+    def _semaphore_for(self, key_env: str, max_concurrent: Optional[int]) -> Optional[threading.Semaphore]:
+        if not max_concurrent or max_concurrent < 1:
+            return None
+        with self._lock:
+            sem = self._semaphores.get(key_env)
+            if sem is None:
+                sem = threading.Semaphore(max_concurrent)
+                self._semaphores[key_env] = sem
+            return sem
+
     def acquire(self, model) -> None:
         """Blocks until it's safe to call `model` without exceeding the
         pacing for its api_key_env. Reads `model.rate_limit_rpm` when the
         registry sets it; falls back to DEFAULT_RPM_FALLBACK otherwise."""
         bucket = self._bucket_for(model.api_key_env, getattr(model, "rate_limit_rpm", None))
         bucket.acquire()
+
+    @contextmanager
+    def slot(self, model) -> Iterator[None]:
+        """Acquire both concurrency semaphore (if `max_concurrent` is set)
+        and the RPM token bucket, releasing the semaphore on exit."""
+        sem = self._semaphore_for(model.api_key_env, getattr(model, "max_concurrent", None))
+        if sem is not None:
+            sem.acquire()
+        try:
+            self.acquire(model)
+            yield
+        finally:
+            if sem is not None:
+                sem.release()
 
 
 _singleton: Optional[RateLimiter] = None

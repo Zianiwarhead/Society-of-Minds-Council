@@ -12,11 +12,11 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from council import executor as _executor
 from council import ratelimit as _ratelimit
@@ -54,7 +54,21 @@ class CompareRow:
         return "PASS" if self.verifier_pass else "FAIL"
 
 
-def collect_context(task: Task, project_dir: Path) -> Dict[str, str]:
+def context_budget_for(model: ModelEntry) -> int:
+    """Estimate a safe character budget for prompt context given the model's
+    context_window (in tokens). Reserves 30% for instructions + output."""
+    if not model.context_window or model.context_window <= 0:
+        return MAX_TOTAL_CONTEXT_CHARS
+    # ~3.5 chars per token, 70% available for context files
+    estimated = int(model.context_window * 3.5 * 0.7)
+    return max(2000, min(MAX_TOTAL_CONTEXT_CHARS, estimated))
+
+
+def collect_context(
+    task: Task,
+    project_dir: Path,
+    max_chars: int = MAX_TOTAL_CONTEXT_CHARS,
+) -> Dict[str, str]:
     """Read target files for prompt context. Missing/unreadable files are
     skipped — a thinner prompt beats a crashed harness."""
     context: Dict[str, str] = {}
@@ -73,7 +87,7 @@ def collect_context(task: Task, project_dir: Path) -> Dict[str, str]:
             rel = str(p.relative_to(project_dir))
         except ValueError:
             rel = p.name
-        budget = MAX_TOTAL_CONTEXT_CHARS - total
+        budget = max_chars - total
         if budget <= 0:
             break
         context[rel] = text[:budget]
@@ -143,18 +157,59 @@ class CompareReport:
     codes: Dict[str, str] = field(default_factory=dict)  # latest verified code per model
 
 
+_COPY_IGNORE_NAMES = (
+    ".git", ".council", "__pycache__", ".pytest_cache", ".mypy_cache",
+    ".tox", ".venv", "venv", "node_modules", "dist", "build",
+)
+
+
+def _git_ls_files(project_dir: Path) -> Optional[List[str]]:
+    """Return tracked + untracked non-ignored relative paths if `project_dir`
+    is a git repo, or None to fall back to directory traversal."""
+    if not (project_dir / ".git").exists() or shutil.which("git") is None:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+            cwd=project_dir,
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.decode("utf-8", errors="replace")
+    return [p for p in raw.split("\0") if p and not p.startswith(".council/")]
+
+
 def _fresh_copy(project_dir: Path) -> Path:
-    """Copy the project (minus VCS, caches, prior results) into a temp dir
-    the harness may freely write into. The working tree is never touched."""
+    """Copy the project (respecting .gitignore when inside a git repo, and
+    skipping VCS/caches/venvs otherwise) into a temp dir. Working tree is
+    never touched."""
     tmpdir = Path(tempfile.mkdtemp(prefix="council-compare-"))
+    git_files = _git_ls_files(project_dir)
+    if git_files is not None:
+        for rel in git_files:
+            src = project_dir / rel
+            if not src.is_file():
+                continue
+            dest = tmpdir / rel
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
+            except OSError:
+                continue
+        return tmpdir
+
     for item in project_dir.iterdir():
-        if item.name in (".git", ".council", "__pycache__", ".pytest_cache"):
+        if item.name in _COPY_IGNORE_NAMES:
             continue
         dest = tmpdir / item.name
         try:
             if item.is_dir():
                 shutil.copytree(item, dest, ignore=shutil.ignore_patterns(
-                    ".git", "__pycache__", ".pytest_cache"))
+                    *_COPY_IGNORE_NAMES))
             else:
                 shutil.copy2(item, dest)
         except OSError:
@@ -165,7 +220,8 @@ def _fresh_copy(project_dir: Path) -> Path:
 def run_create(models: List[ModelEntry], filename: str, task_description: str,
                project_dir: Path, config: CouncilConfig, prompt: str,
                timeout_seconds: int = 180,
-               max_workers: int = 4) -> CompareReport:
+               max_workers: int = 4,
+               on_progress: Optional[Callable[[str], None]] = None) -> CompareReport:
     """Greenfield bake-off: each model writes a whole file. The file is
     saved into an isolated temp copy of the project and the verifier runs
     there (e.g. `python -m py_compile <file>`). A response with no code
@@ -174,17 +230,25 @@ def run_create(models: List[ModelEntry], filename: str, task_description: str,
                   + "-" + uuid.uuid4().hex[:6])
     report = CompareReport(compare_id=compare_id, task_description=task_description)
     workers = max(1, min(len(models), max_workers))
+    total = len(models)
 
     def _call(m: ModelEntry):
-        _ratelimit.get_limiter().acquire(m)
-        return m, _executor.safe_call(m, prompt, timeout_seconds,
+        with _ratelimit.get_limiter().slot(m):
+            return m, _executor.safe_call(m, prompt, timeout_seconds,
                                           workdir=project_dir)
 
     calls: Dict[str, object] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for model, res in pool.map(_call, models):
+        futures = {pool.submit(_call, m): m for m in models}
+        done_count = 0
+        for fut in as_completed(futures):
+            model, res = fut.result()
+            done_count += 1
             calls[model.id] = (model, res)
             report.raw_responses[model.id] = res.text if res.ok else ""
+            if on_progress:
+                status = f"{res.latency_seconds:.1f}s" if res.ok else f"ERR: {(res.error or '')[:60]}"
+                on_progress(f"  [{done_count}/{total}] {model.id} ({status})")
 
     for model in models:
         _, res = calls[model.id]
@@ -231,24 +295,40 @@ def run_create(models: List[ModelEntry], filename: str, task_description: str,
 def run_compare(models: List[ModelEntry], task: Task, project_dir: Path,
                config: CouncilConfig, prompt: str,
                timeout_seconds: int = 120,
-               max_workers: int = 4) -> CompareReport:
+               max_workers: int = 4,
+               on_progress: Optional[Callable[[str], None]] = None) -> CompareReport:
     compare_id = (datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
                   + "-" + uuid.uuid4().hex[:6])
     report = CompareReport(compare_id=compare_id, task_description=task.description)
     workers = max(1, min(len(models), max_workers))
+    total = len(models)
 
     # Parallel fan-out for the network-bound calls, then apply + verify
     # each response in an isolated temp copy (CPU-bound, fast).
+    def _prompt_for(m: ModelEntry) -> str:
+        budget = context_budget_for(m)
+        if budget < MAX_TOTAL_CONTEXT_CHARS:
+            ctx = collect_context(task, project_dir, max_chars=budget)
+            return _executor.build_prompt(task.description, ctx)
+        return prompt
+
     def _call(m: ModelEntry):
-        _ratelimit.get_limiter().acquire(m)
-        return m, _executor.safe_call(m, prompt, timeout_seconds,
+        with _ratelimit.get_limiter().slot(m):
+            return m, _executor.safe_call(m, _prompt_for(m), timeout_seconds,
                                           workdir=project_dir)
 
     calls: Dict[str, object] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for model, res in pool.map(_call, models):
+        futures = {pool.submit(_call, m): m for m in models}
+        done_count = 0
+        for fut in as_completed(futures):
+            model, res = fut.result()
+            done_count += 1
             calls[model.id] = (model, res)
             report.raw_responses[model.id] = res.text if res.ok else ""
+            if on_progress:
+                status = f"{res.latency_seconds:.1f}s" if res.ok else f"ERR: {(res.error or '')[:60]}"
+                on_progress(f"  [{done_count}/{total}] {model.id} ({status})")
 
     for model in models:
         _, res = calls[model.id]

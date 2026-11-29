@@ -18,12 +18,15 @@ to review and apply yourself. Pass --apply to have it applied directly.
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sys
 from pathlib import Path
 from typing import List, Optional
 
+from council import __version__
 from council import executor as _executor
+from council.env import load_dotenv
 from council.classifier import (
     Attempt,
     NoEligibleModelError,
@@ -34,7 +37,7 @@ from council.classifier import (
     required_capabilities,
     select_initial_model,
 )
-from council.compare import _apply_diff, _fresh_copy, collect_context
+from council.compare import _apply_diff, _fresh_copy, collect_context, context_budget_for
 from council.config import ConfigError, VerifyStep, load_config
 from council.discovery import (
     DiscoveryError,
@@ -57,6 +60,11 @@ def _build_parser() -> argparse.ArgumentParser:
             "AI Council — multi-model task routing with free-first, "
             "escalate-on-failure execution."
         ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -118,6 +126,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Apply the final passing diff to the working tree. Default: "
              "write it to .council/runs/<task-id>/final.diff and leave your "
              "tree untouched — nothing is auto-applied unless you opt in.",
+    )
+    run.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show task classification, selected model, and verify steps without calling any model.",
+    )
+    run.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="Force Docker sandbox isolation for verify steps (requires docker + sandbox.image).",
     )
 
     models = subparsers.add_parser("models", help="Inspect the model registry.")
@@ -222,16 +240,32 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="Per-model call timeout. Defaults to 120.",
     )
+    compare.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="Force Docker sandbox isolation for verify steps.",
+    )
+    compare.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit the scoreboard summary as JSON to stdout (progress goes to stderr).",
+    )
 
     collab = subparsers.add_parser(
         "collab",
         help="Council mode: models write, critique, and revise together.",
     )
     collab.add_argument(
+        "path",
+        nargs="?",
+        help="File or directory to fix collaboratively (fix mode). Omit if using --create.",
+    )
+    collab.add_argument(
         "--create",
-        required=True,
+        default=None,
         metavar="FILE",
-        help="File the council builds together, e.g. game.py.",
+        help="File the council builds together, e.g. game.py (greenfield mode).",
     )
     collab.add_argument(
         "--task",
@@ -301,6 +335,17 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Cap reviewers per author (best-ranked first). 0 = every peer "
              "reviews. Needed past a handful of minds (pairs scale as N^2).",
+    )
+    collab.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="Force Docker sandbox isolation for verify steps.",
+    )
+    collab.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit the scoreboard summary as JSON to stdout (progress goes to stderr).",
     )
 
     return parser
@@ -408,7 +453,7 @@ def _run_model_attempt(
     `decide_next` straight to the terminal state instead of escalating to
     the next model, which is exactly what the loop exists to do.
     """
-    context = collect_context(task, project_dir)
+    context = collect_context(task, project_dir, max_chars=context_budget_for(model))
     prompt = _executor.build_prompt(task.description, context)
     res = _executor.safe_call(model, prompt, timeout_seconds, workdir=project_dir)
     if not res.ok:
@@ -501,12 +546,16 @@ def _cmd_models(args: argparse.Namespace) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     project_dir = Path(args.project_dir).resolve()
+    load_dotenv(project_dir / ".env")
 
     try:
         config = load_config(project_dir)
     except ConfigError as exc:
         print(f"council: config error: {exc}", file=sys.stderr)
         return 2
+
+    if getattr(args, "sandbox", False):
+        config.sandbox.enabled = True
 
     if args.verify:
         config.verify = [VerifyStep(name="override", run=args.verify, required=True)]
@@ -558,10 +607,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
     print(f"  complexity        : {complexity} (score {score})")
     print(f"  required_caps     : {caps}")
     print(f"  first_model       : {first_model.id} [{first_model.cost_tier}]")
-    print(f"  sandbox.image     : {config.sandbox.image}")
+    print(f"  sandbox           : {config.sandbox.runtime} (active={config.sandbox.is_active()}, image={config.sandbox.image})")
     if live_note:
         print(f"  registry          : {live_note}")
     print()
+
+    if getattr(args, "dry_run", False):
+        print("Verify steps:")
+        for step in config.verify:
+            print(f"  - {step.name}: {step.run} (required={step.required})")
+        print("\ncouncil: --dry-run — stopping before verifier and model calls.")
+        return 0
 
     # Zero-cost check: does the current tree already pass, with no model
     # called at all? This is the free-first philosophy taken to its logical
@@ -601,7 +657,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 print(f"  verify {step.name}: {status}{extra}")
 
         try:
-            next_step = decide_next(task, registry, attempts)
+            next_step = decide_next(
+                task, registry, attempts,
+                max_paid_attempts=getattr(config, "max_paid_attempts", 1),
+            )
         except NoEligibleModelError as exc:
             fallback_report = vreport if vreport is not None else as_is_report
             review_dir = _write_review(
@@ -713,11 +772,14 @@ def _load_config_and_pool(args: argparse.Namespace):
     """Shared setup for compare/collab. Returns (project_dir, config,
     pool, live_note) or (None, exit_code) on error."""
     project_dir = Path(args.project_dir).resolve()
+    load_dotenv(project_dir / ".env")
     try:
         config = load_config(project_dir)
     except ConfigError as exc:
         print(f"council: config error: {exc}", file=sys.stderr)
         return None, 2
+    if getattr(args, "sandbox", False):
+        config.sandbox.enabled = True
     try:
         registry, live_note = _load_registry_for_run(
             args.registry, project_dir,
@@ -732,6 +794,29 @@ def _load_config_and_pool(args: argparse.Namespace):
         print(f"council: {err}", file=sys.stderr)
         return None, 2
     return (project_dir, config, pool, live_note), 0
+
+
+def _emit_json_report(report, outdir: Path) -> None:
+    payload = {
+        "compare_id": report.compare_id,
+        "task": report.task_description,
+        "report_dir": str(outdir),
+        "passed": any(r.verdict == "PASS" for r in report.rows),
+        "rows": [
+            {
+                "model": r.model_id,
+                "tier": r.cost_tier,
+                "verdict": r.verdict,
+                "latency_s": round(r.latency_seconds, 2),
+                "prompt_tokens": r.prompt_tokens,
+                "completion_tokens": r.completion_tokens,
+                "est_cost_usd": round(r.est_cost_usd, 6),
+                "error": r.error,
+            }
+            for r in report.rows
+        ],
+    }
+    print(json.dumps(payload, indent=2))
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
@@ -753,17 +838,22 @@ def _cmd_compare(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 2
 
+    json_mode = getattr(args, "json_output", False)
+    log_stream = sys.stderr if json_mode else sys.stdout
+    progress = lambda msg: print(msg, file=log_stream, flush=True)
+
     if getattr(args, "create", None):
         # Greenfield mode: no target file, models write the whole thing.
         filename = Path(args.create).name
         prompt = build_create_prompt(args.task, filename)
-        print(f"Bake-off (create {filename}): {len(pool)} model(s) — '{args.task}'")
+        print(f"Bake-off (create {filename}): {len(pool)} model(s) — '{args.task}'", file=log_stream)
         if live_note:
-            print(f"  registry: {live_note}")
-        print(f"  pool: {', '.join(m.id for m in pool)}")
-        print()
+            print(f"  registry: {live_note}", file=log_stream)
+        print(f"  pool: {', '.join(m.id for m in pool)}", file=log_stream)
+        print(file=log_stream)
         report = run_create(pool, filename, args.task, project_dir, config,
-                            prompt, timeout_seconds=args.timeout)
+                            prompt, timeout_seconds=args.timeout,
+                            on_progress=progress)
     else:
         if not args.path:
             print("council: give a target path or --create FILE", file=sys.stderr)
@@ -781,24 +871,28 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         context = collect_context(task, project_dir)
         prompt = build_prompt(task.description, context)
 
-        print(f"Bake-off: {len(pool)} model(s) — '{task.description}'")
+        print(f"Bake-off: {len(pool)} model(s) — '{task.description}'", file=log_stream)
         if live_note:
-            print(f"  registry: {live_note}")
-        print(f"  pool: {', '.join(m.id for m in pool)}")
-        print()
+            print(f"  registry: {live_note}", file=log_stream)
+        print(f"  pool: {', '.join(m.id for m in pool)}", file=log_stream)
+        print(file=log_stream)
 
         report = run_compare(pool, task, project_dir, config, prompt,
-                             timeout_seconds=args.timeout)
+                             timeout_seconds=args.timeout,
+                             on_progress=progress)
     outdir = write_compare_report(project_dir, report)
 
-    _print_scoreboard(report)
-    print(f"\nreport: {outdir}")
+    if json_mode:
+        _emit_json_report(report, outdir)
+    else:
+        _print_scoreboard(report)
+        print(f"\nreport: {outdir}")
     return 0 if any(r.verdict == "PASS" for r in report.rows) else 1
 
 
 def _cmd_collab(args: argparse.Namespace) -> int:
-    from council.collab import run_council, write_council_report
-    from council.executor import build_create_prompt
+    from council.collab import run_council, run_council_fix, write_council_report
+    from council.executor import build_create_prompt, build_prompt
 
     setup, code = _load_config_and_pool(args)
     if setup is None:
@@ -809,13 +903,20 @@ def _cmd_collab(args: argparse.Namespace) -> int:
         print("council: collab needs at least one model", file=sys.stderr)
         return 2
 
-    filename = Path(args.create).name
-    prompt = build_create_prompt(args.task, filename)
-    print(f"Council (create {filename}): {len(pool)} mind(s) — '{args.task}'")
-    if live_note:
-        print(f"  registry: {live_note}")
-    print(f"  pool: {', '.join(m.id for m in pool)}")
-    print("  rounds: write -> review -> revise -> best verified wins")
+    create_file = getattr(args, "create", None)
+    target_path = getattr(args, "path", None)
+    if create_file and target_path:
+        print("council: give either a target path or --create FILE, not both",
+              file=sys.stderr)
+        return 2
+    if not create_file and not target_path:
+        print("council: give a target path or --create FILE", file=sys.stderr)
+        return 2
+
+    json_mode = getattr(args, "json_output", False)
+    log_stream = sys.stderr if json_mode else sys.stdout
+    progress = lambda msg: print(msg, file=log_stream, flush=True)
+
     human_notes = ""
     if getattr(args, "feedback", None):
         try:
@@ -826,26 +927,68 @@ def _cmd_collab(args: argparse.Namespace) -> int:
         if not human_notes:
             print("council: feedback file is empty", file=sys.stderr)
             return 2
-        print(f"  human feedback: {args.feedback} ({len(human_notes)} chars)")
-    print()
 
-    report = run_council(pool, filename, args.task, project_dir, config,
-                         prompt, timeout_seconds=args.timeout,
-                         human_notes=human_notes,
-                         max_reviewers=getattr(args, "max_reviewers", 0) or 0)
+    if create_file:
+        filename = Path(create_file).name
+        prompt = build_create_prompt(args.task, filename)
+        print(f"Council (create {filename}): {len(pool)} mind(s) — '{args.task}'", file=log_stream)
+        if live_note:
+            print(f"  registry: {live_note}", file=log_stream)
+        print(f"  pool: {', '.join(m.id for m in pool)}", file=log_stream)
+        print("  rounds: write -> review -> revise -> best verified wins", file=log_stream)
+        if human_notes:
+            print(f"  human feedback: {args.feedback} ({len(human_notes)} chars)", file=log_stream)
+        print(file=log_stream)
+
+        report = run_council(pool, filename, args.task, project_dir, config,
+                             prompt, timeout_seconds=args.timeout,
+                             human_notes=human_notes,
+                             max_reviewers=getattr(args, "max_reviewers", 0) or 0,
+                             on_progress=progress)
+    else:
+        try:
+            task = build_task(
+                path=target_path, diff_ref=None, description=args.task,
+                verifier_command=config.verify[0].run if config.verify else None,
+                cwd=project_dir,
+            )
+        except IngestionError as exc:
+            print(f"council: {exc}", file=sys.stderr)
+            return 2
+        context = collect_context(task, project_dir)
+        prompt = build_prompt(task.description, context)
+        print(f"Council (fix {target_path}): {len(pool)} mind(s) — '{args.task}'", file=log_stream)
+        if live_note:
+            print(f"  registry: {live_note}", file=log_stream)
+        print(f"  pool: {', '.join(m.id for m in pool)}", file=log_stream)
+        print("  rounds: write -> review -> revise -> best verified wins", file=log_stream)
+        if human_notes:
+            print(f"  human feedback: {args.feedback} ({len(human_notes)} chars)", file=log_stream)
+        print(file=log_stream)
+
+        report = run_council_fix(pool, task, project_dir, config, prompt,
+                                 timeout_seconds=args.timeout,
+                                 human_notes=human_notes,
+                                 max_reviewers=getattr(args, "max_reviewers", 0) or 0,
+                                 on_progress=progress)
+        filename = None
+
     outdir = write_council_report(project_dir, report)
 
-    _print_scoreboard(report)
-    print(f"\nreport: {outdir}")
+    if json_mode:
+        _emit_json_report(report, outdir)
+    else:
+        _print_scoreboard(report)
+        print(f"\nreport: {outdir}")
 
-    if getattr(args, "interactive", False):
+    if getattr(args, "interactive", False) and filename:
         from council.collab import MAX_INTERACTIVE_ROUNDS, run_revise_round
         codes = dict(report.codes)
         for round_no in range(1, MAX_INTERACTIVE_ROUNDS + 1):
             try:
                 notes = input(
                     f"\nDirect the council, round {round_no} "
-                    f"(empty = done, games at {outdir}):\n> "
+                    f"(empty = done, files at {outdir}):\n> "
                 ).strip()
             except (EOFError, KeyboardInterrupt):
                 print()
@@ -855,7 +998,8 @@ def _cmd_collab(args: argparse.Namespace) -> int:
             rows, codes = run_revise_round(
                 pool, codes, {}, filename, args.task, project_dir, config,
                 human_notes=notes, timeout_seconds=args.timeout,
-                round_tag=f"you-round{round_no}", report=report)
+                round_tag=f"you-round{round_no}", report=report,
+                on_progress=progress)
             if any(r.verdict == "PASS" for r in rows):
                 for r in rows:
                     r.model_id = f"{r.model_id} (you{round_no})"
@@ -868,6 +1012,7 @@ def _cmd_collab(args: argparse.Namespace) -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    load_dotenv(Path.cwd() / ".env")
     parser = _build_parser()
     args = parser.parse_args(argv)
 
