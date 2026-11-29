@@ -24,6 +24,16 @@ class Task:
     verifier_command: Optional[str]
     created_at: str
 
+    def __post_init__(self) -> None:
+        if not self.description or not self.description.strip():
+            raise ValueError("Task description must not be empty")
+        if self.files_touched < 0:
+            raise ValueError(f"files_touched must be >= 0, got {self.files_touched}")
+        if self.lines_changed < 0:
+            raise ValueError(f"lines_changed must be >= 0, got {self.lines_changed}")
+        if self.retry_count < 0:
+            raise ValueError(f"retry_count must be >= 0, got {self.retry_count}")
+
     def to_dict(self) -> dict:
         return {
             "id": self.id,

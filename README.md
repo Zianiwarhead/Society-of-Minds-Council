@@ -56,7 +56,7 @@ to land it directly. `--timeout` sets the per-model call budget.
 No Docker sandbox yet — the verifier runs on host, and every attempt
 verifies in temp copies (never your tree). The council is only as smart
 as its verifier: a trivial check grades formatting, a behavioral check
-grades the fix. Parsses ≠ runs (see `examples/verify_game.py`).
+grades the fix. Parses ≠ runs (see `examples/verify_game.py`).
 
 ## Bake-off (`council compare`)
 Same prompt to N models: fix mode (diffs applied + verified) or create

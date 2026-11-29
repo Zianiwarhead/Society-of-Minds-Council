@@ -267,21 +267,9 @@ def run_compare(models: List[ModelEntry], task: Task, project_dir: Path,
                 est_cost_usd=res.estimated_cost_usd(
                     model.cost_per_1k_input, model.cost_per_1k_output)))
             continue
-        # Apply + verify in an isolated temp copy.
-        tmpdir = Path(tempfile.mkdtemp(prefix="council-compare-"))
+        # Apply + verify in an isolated temp copy (use shared _fresh_copy helper).
+        tmpdir = _fresh_copy(project_dir)
         try:
-            for item in project_dir.iterdir():
-                if item.name in (".git", ".council", "__pycache__", ".pytest_cache"):
-                    continue
-                dest = tmpdir / item.name
-                try:
-                    if item.is_dir():
-                        shutil.copytree(item, dest, ignore=shutil.ignore_patterns(
-                            ".git", "__pycache__", ".pytest_cache"))
-                    else:
-                        shutil.copy2(item, dest)
-                except OSError:
-                    continue
             apply_err = _apply_diff(tmpdir, diff)
             if apply_err is not None:
                 report.rows.append(CompareRow(

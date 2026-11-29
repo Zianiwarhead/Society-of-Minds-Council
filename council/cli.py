@@ -693,9 +693,16 @@ def _select_pool(registry: ModelRegistry, args: argparse.Namespace) -> tuple[lis
 
 
 def _print_scoreboard(report) -> None:
-    print(f"{'model':<40} {'tier':<7} {'verdict':<12} {'latency':<8} {'tok in/out':<14} {'est cost'}")
+    # Adapt the model-id column to the longest actual ID so the table never
+    # truncates names (long OpenRouter IDs are common).
+    min_model_col = len("model")
+    model_col = max(min_model_col, max((len(r.model_id) for r in report.rows), default=min_model_col))
+    header = (f"{'model':<{model_col}} {'tier':<7} {'verdict':<12} "
+              f"{'latency':<8} {'tok in/out':<14} {'est cost'}")
+    print(header)
+    print("-" * len(header))
     for r in report.rows:
-        print(f"{r.model_id:<40} {r.cost_tier:<7} {r.verdict:<12} "
+        print(f"{r.model_id:<{model_col}} {r.cost_tier:<7} {r.verdict:<12} "
               f"{r.latency_seconds:<8.1f} {r.prompt_tokens}/{r.completion_tokens:<11} "
               f"${r.est_cost_usd:.6f}")
         if r.error:

@@ -28,6 +28,10 @@ class SandboxConfig:
     memory: str = "2g"
     cpus: int = 2
 
+    def is_active(self) -> bool:
+        """True when the sandbox will actually be launched (not host-only)."""
+        return self.runtime not in ("none", "host", "")
+
 
 @dataclass
 class CouncilConfig:
@@ -77,8 +81,9 @@ def load_config(project_dir: Path) -> CouncilConfig:
     )
     if sandbox.runtime == "docker" and not sandbox.image:
         raise ConfigError(
-            "sandbox.image is required in .council.yaml — v1 does not "
-            "guess a container image from the project type (see Section 4)"
+            "sandbox.image is required when sandbox.runtime is 'docker' — "
+            "v1 does not guess a container image from the project type (see Section 4). "
+            "Set sandbox.runtime to 'none' to skip the image requirement and run on host."
         )
 
     return CouncilConfig(

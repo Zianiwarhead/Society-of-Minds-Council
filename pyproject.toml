@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "society-of-minds-council"
+version = "0.1.0"
+description = "Multi-model AI council: free-first task routing, bake-offs, and collaborative revision."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = ["pyyaml>=6.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "pytest-mock"]
+
+[project.scripts]
+council = "council.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["council*"]

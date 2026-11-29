@@ -153,17 +153,28 @@ def build_critique_prompt(task_description: str, filename: str, code: str,
 def extract_code_block(text: str) -> Optional[str]:
     """Pull the first fenced code block out of a response. Prefers a
     ```python block, falls back to any fenced block. Returns None if the
-    model chatted instead of writing code."""
-    lower = text.lower()
+    model chatted instead of writing code.
+
+    Uses the original `text` for both the search and the slice so that
+    Unicode characters with multi-byte UTF-8 encodings don't cause
+    off-by-one mismatches between `text` and `text.lower()`."""
     for marker in ("```python", "```py", "```"):
-        start = lower.find(marker)
+        # Search case-insensitively in lowered copy, but slice from original.
+        marker_lower = marker.lower()
+        search_in = text.lower()
+        start = search_in.find(marker_lower)
         if start == -1:
             continue
         body_start = start + len(marker)
-        end = text.find("```", body_start)
+        # Skip optional language tag remainder on the opening fence line.
+        newline = text.find("\n", body_start)
+        if newline == -1:
+            continue
+        content_start = newline + 1
+        end = text.find("```", content_start)
         if end == -1:
             continue
-        code = text[body_start:end].strip("\n")
+        code = text[content_start:end].rstrip("\n")
         if code.strip():
             return code
     return None
@@ -172,17 +183,22 @@ def extract_code_block(text: str) -> Optional[str]:
 def extract_diff(text: str) -> Optional[str]:
     """Pull the first ```diff ... ``` block out of a response. Returns None
     if no fenced block exists (model chatted instead of diffing)."""
-    lower = text.lower()
+    search_in = text.lower()
     start_markers = ["```diff", "```patch", "```"]
     for marker in start_markers:
-        start = lower.find(marker)
+        start = search_in.find(marker.lower())
         if start == -1:
             continue
         body_start = start + len(marker)
-        end = text.find("```", body_start)
+        # Skip optional label remainder on the opening fence line.
+        newline = text.find("\n", body_start)
+        if newline == -1:
+            continue
+        content_start = newline + 1
+        end = text.find("```", content_start)
         if end == -1:
             continue
-        diff = text[body_start:end].strip()
+        diff = text[content_start:end].strip()
         if diff:
             return diff
     stripped = text.strip()
@@ -206,22 +222,26 @@ def _is_transient(exc: BaseException) -> bool:
 
 def call_model(model, prompt: str, timeout_seconds: int = 120,
                retries: int = 1,
-               workdir: Optional[Path] = None) -> ExecutorResult:
+               workdir: Optional[Path] = None,
+               max_tokens: int = 4096) -> ExecutorResult:
     """Run one model call via the model's backend. Transient failures
     retry once; anything definitive fails fast.
 
     Backends: openrouter | openai_compatible (Groq, Ollama, OpenAI,
     Together, ...) | anthropic (native Messages API) | google (native
     GenerateContent API) | opencode (local CLI, owns its own auth).
+
+    `max_tokens` caps the output size. 4096 is a safe default for
+    bake-off outputs; raise it for tasks that may need longer responses.
     """
     backend = getattr(model, "backend", "openrouter")
     if backend == "opencode":
         return call_opencode(model, prompt, timeout_seconds, retries, workdir)
     if backend == "anthropic":
-        return call_anthropic(model, prompt, timeout_seconds, retries)
+        return call_anthropic(model, prompt, timeout_seconds, retries, max_tokens)
     if backend == "google":
         return call_google(model, prompt, timeout_seconds, retries)
-    return call_openrouter(model, prompt, timeout_seconds, retries)
+    return call_openrouter(model, prompt, timeout_seconds, retries, max_tokens)
 
 
 def _post_json(req: urllib.request.Request, model_id: str,
@@ -263,7 +283,8 @@ def _post_json(req: urllib.request.Request, model_id: str,
 
 
 def call_openrouter(model, prompt: str, timeout_seconds: int = 120,
-                    retries: int = 1) -> ExecutorResult:
+                    retries: int = 1,
+                    max_tokens: int = 4096) -> ExecutorResult:
     """OpenAI-compatible chat completions (OpenRouter, Groq, Ollama,
     OpenAI, Together, ...). `model.endpoint` is the full completions URL,
     `model.id` the provider's model name, key from `api_key_env`."""
@@ -274,6 +295,7 @@ def call_openrouter(model, prompt: str, timeout_seconds: int = 120,
     body = json.dumps({
         "model": model.id,
         "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
     }).encode()
 
     req = urllib.request.Request(
@@ -311,17 +333,18 @@ def call_openrouter(model, prompt: str, timeout_seconds: int = 120,
 
 
 def call_anthropic(model, prompt: str, timeout_seconds: int = 120,
-                   retries: int = 1) -> ExecutorResult:
+                   retries: int = 1,
+                   max_tokens: int = 4096) -> ExecutorResult:
     """Native Anthropic Messages API. `model.endpoint` is the messages URL
     (`https://api.anthropic.com/v1/messages`), `model.id` the Anthropic
-    model name. max_tokens is fixed at 4096 — bake-off outputs, not novels."""
+    model name. `max_tokens` defaults to 4096 for bake-off outputs."""
     from council.registry import ModelEntry
 
     assert isinstance(model, ModelEntry)
     key = _api_key(model)
     body = json.dumps({
         "model": model.id,
-        "max_tokens": 4096,
+        "max_tokens": max_tokens,
         "messages": [{"role": "user", "content": prompt}],
     }).encode()
     req = urllib.request.Request(

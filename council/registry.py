@@ -207,7 +207,12 @@ def load_registry(path: Path) -> ModelRegistry:
     entries = [_parse_entry(e) for e in raw]
 
     ids = [e.id for e in entries]
-    duplicates = {i for i in ids if ids.count(i) > 1}
+    seen: set = set()
+    duplicates: set = set()
+    for i in ids:
+        if i in seen:
+            duplicates.add(i)
+        seen.add(i)
     if duplicates:
         raise RegistryError(f"duplicate model id(s) in models.yaml: {sorted(duplicates)}")
 

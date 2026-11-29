@@ -171,7 +171,10 @@ def run_council(models: List[ModelEntry], filename: str, task_description: str,
                         f"--- review by {critic_id} ---\n{res.text.strip()[:2000]}")
 
     # ---- Phase 3: everyone revises their OWN code ----
-    phase1_notes = {r.model_id: (r.error or "") for r in report.rows
+    # Capture Phase-1 rows before they may be replaced, so the best Phase-1
+    # PASS is preserved as a fallback when Phase-3 produces no PASS at all.
+    phase1_rows = list(report.rows)
+    phase1_notes = {r.model_id: (r.error or "") for r in phase1_rows
                     if r.model_id in codes}
     rows, codes = run_revise_round(
         models, codes, reviews, filename, task_description,
@@ -183,6 +186,10 @@ def run_council(models: List[ModelEntry], filename: str, task_description: str,
         for r in rows:
             r.model_id = f"{r.model_id} (rev)"
         report.rows = rows
+    elif any(r.verdict == "PASS" for r in phase1_rows):
+        # Phase 3 produced no improvement — keep the Phase-1 winners.
+        # (report.rows already holds phase1_rows; nothing to do.)
+        pass
     report.codes = codes
     return report
 
